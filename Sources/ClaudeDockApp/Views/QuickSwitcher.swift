@@ -148,7 +148,8 @@ final class QuickSwitcher {
         panel.alphaValue = 0
         panel.makeKeyAndOrderFront(nil)
         // Wait for SwiftUI to commit the reset state and measured list height before revealing.
-        DispatchQueue.main.async {
+        // 外层闭包也弱引用 self：Swift 6.4 会把内外捕获方式不一致当作警告（CI 里是错误）。
+        DispatchQueue.main.async { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, self.visibilityGeneration == generation, self.isShown, let panel = self.panel else { return }
                 self.fitToContent(anchorTopY: anchorTopY)
