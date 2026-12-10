@@ -337,7 +337,23 @@ struct SurfaceModifier: ViewModifier {
         content
             .background {
                 ZStack {
-                    shape.fill(isHovered ? DS.cardHoverFill : DS.cardFill)
+                    // 阴影只投在背景形状上：形状的轮廓是解析出来的，渲染很便宜。
+                    // 之前把两层大半径阴影挂在整张卡片（含全部文字、图标）上，SwiftUI 要先把整张卡离屏光栅化再模糊，
+                    // 页面上一堆卡片 + 悬停/切页动画时每帧都要重做，这是全局卡顿的主要来源之一。
+                    shape
+                        .fill(isHovered ? DS.cardHoverFill : DS.cardFill)
+                        // 第一层：贴边的接触阴影
+                        .shadow(
+                            color: .black.opacity(isDark ? 0.24 : (isHovered ? 0.055 : 0.03)),
+                            radius: isHovered ? 2.5 : 1.5,
+                            y: 1
+                        )
+                        // 第二层：柔和的环境阴影
+                        .shadow(
+                            color: .black.opacity(isDark ? (isHovered ? 0.34 : 0.16) : (isHovered ? 0.085 : 0.04)),
+                            radius: isHovered ? 16 : 8,
+                            y: isHovered ? 6 : 3
+                        )
                     if let tint {
                         shape.fill(
                             LinearGradient(
@@ -365,18 +381,6 @@ struct SurfaceModifier: ViewModifier {
                     lineWidth: accent == nil ? pixel : max(1.25, pixel * 1.5)
                 )
             }
-            // Step 1: crisp contact shadow
-            .shadow(
-                color: .black.opacity(isDark ? 0.24 : (isHovered ? 0.055 : 0.03)),
-                radius: isHovered ? 2.5 : 1.5,
-                y: 1
-            )
-            // Step 2: soft ambient elevation shadow
-            .shadow(
-                color: .black.opacity(isDark ? (isHovered ? 0.34 : 0.16) : (isHovered ? 0.085 : 0.04)),
-                radius: isHovered ? 16 : 8,
-                y: isHovered ? 6 : 3
-            )
             .offset(y: isHovered && !reduceMotion ? -1.5 : 0)
     }
 }
@@ -502,7 +506,13 @@ struct PrimaryButton: ButtonStyle {
                 .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: ButtonMetrics.minHeight(for: controlSize))
                 .background {
                     ZStack {
+                        // 阴影只投在填充形状上，不让整颗按钮（含文字）离屏渲染。
                         shape.fill(fillTint)
+                            .shadow(
+                                color: fillTint.opacity(isEnabled ? (pressed ? 0.10 : (isHovered ? 0.30 : 0.18)) : 0),
+                                radius: pressed ? 2 : (isHovered ? 8 : 4),
+                                y: pressed ? 0 : 2
+                            )
                         shape.fill(
                             LinearGradient(
                                 colors: [
@@ -536,11 +546,6 @@ struct PrimaryButton: ButtonStyle {
                             .padding(-3)
                     }
                 }
-                .shadow(
-                    color: fillTint.opacity(isEnabled ? (pressed ? 0.10 : (isHovered ? 0.30 : 0.18)) : 0),
-                    radius: pressed ? 2 : (isHovered ? 8 : 4),
-                    y: pressed ? 0 : 2
-                )
                 .scaleEffect(pressed && !reduceMotion ? 0.98 : 1)
                 .opacity(isEnabled ? 1 : 0.44)
                 .contentShape(shape)
@@ -599,6 +604,7 @@ struct SecondaryButton: ButtonStyle {
                     } else {
                         ZStack {
                             shape.fill(pressed ? DS.controlPressedFill : (isHovered ? DS.controlHoverFill : DS.controlFill))
+                                .shadow(color: .black.opacity(isEnabled && !pressed ? 0.035 : 0), radius: 2, y: 1)
                             shape
                                 .strokeBorder(
                                     LinearGradient(colors: [DS.innerHighlight, .clear], startPoint: .top, endPoint: .bottom),
@@ -621,11 +627,6 @@ struct SecondaryButton: ButtonStyle {
                             .padding(-3)
                     }
                 }
-                .shadow(
-                    color: .black.opacity(tint == nil && isEnabled && !pressed ? 0.035 : 0),
-                    radius: 2,
-                    y: 1
-                )
                 .scaleEffect(pressed && !reduceMotion ? 0.98 : 1)
                 .opacity(isEnabled ? 1 : 0.42)
                 .contentShape(shape)
@@ -810,51 +811,6 @@ struct SidebarBadge: View {
                 Capsule()
                     .fill(emphasized ? tone.opacity(0.14) : Color.primary.opacity(0.07))
             )
-    }
-}
-
-/// Rounded selection pill with tinted fill, hover highlight, and optional trailing badge.
-struct SidebarRowChrome: ViewModifier {
-    let isSelected: Bool
-    var accent: Color = .accentColor
-
-    @State private var isHovered = false
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.displayScale) private var displayScale
-
-    func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: DS.Radius.button, style: .continuous)
-        let isDark = colorScheme == .dark
-
-        content
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background {
-                if isSelected {
-                    shape.fill(accent.opacity(isDark ? 0.20 : 0.13))
-                } else if isHovered {
-                    shape.fill(Color.primary.opacity(isDark ? 0.065 : 0.045))
-                }
-            }
-            .overlay {
-                if isSelected {
-                    shape.strokeBorder(
-                        accent.opacity(isDark ? 0.32 : 0.22),
-                        lineWidth: 1 / max(1, displayScale)
-                    )
-                }
-            }
-            .contentShape(shape)
-            .onHover { hovering in
-                withAnimation(DS.Motion.quick) { isHovered = hovering }
-            }
-    }
-}
-
-extension View {
-    func sidebarRowStyle(selected: Bool, accent: Color = .accentColor) -> some View {
-        modifier(SidebarRowChrome(isSelected: selected, accent: accent))
     }
 }
 

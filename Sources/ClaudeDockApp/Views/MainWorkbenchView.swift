@@ -2,14 +2,10 @@
 import AppKit
 import ClaudeDockCore
 import SwiftUI
-import UniformTypeIdentifiers
 
 /// Main window: unified seamless titlebar, translucent custom sidebar, pinned incident banners, and bottom toasts.
 struct MainWorkbenchView: View {
     @ObservedObject var vm: DockViewModel
-    @State private var draggedAccountID: String?
-    @State private var dragPreviewOrder: [String]?
-    @State private var dragResetTask: Task<Void, Never>?
 
     var body: some View {
         NavigationSplitView {
@@ -129,7 +125,7 @@ struct MainWorkbenchView: View {
         }
     }
 
-    // MARK: Custom Translucent Sidebar
+    // MARK: 系统侧边栏
 
     private var activeSelection: SidebarItem {
         if vm.route == .accounts, let id = vm.selectedAccountID, vm.accounts.contains(where: { $0.id == id }) {
@@ -138,195 +134,96 @@ struct MainWorkbenchView: View {
         return .route(vm.route)
     }
 
-    private var displayedSidebarAccounts: [AccountProfile] {
-        guard let order = dragPreviewOrder else { return vm.accounts }
-        let byID = Dictionary(vm.accounts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let ordered = order.compactMap { byID[$0] }
-        guard ordered.count == vm.accounts.count else { return vm.accounts }
-        return ordered
+    /// 侧边栏选中状态直接映射到 vm 的路由；有未保存修改时 navigate 会先弹确认，选中项随 vm 回读，不会“跳过去”。
+    private var sidebarSelection: Binding<SidebarItem?> {
+        Binding(
+            get: { activeSelection },
+            set: { item in
+                switch item {
+                case .route(let route):
+                    if route == .accounts, vm.unsavedEdits == nil {
+                        vm.selectedAccountID = nil
+                    }
+                    vm.navigate(to: route)
+                case .account(let id):
+                    vm.navigate(to: .accounts, account: id)
+                case nil:
+                    break
+                }
+            }
+        )
     }
 
+    /// 用系统 sidebar 样式的 List：选中高亮、材质、标题栏安全区、键盘导航、拖动排序都交给 AppKit。
+    /// 之前的自绘版本把 ScrollView 放进 `.ignoresSafeArea(.top)` 再手动垫 52pt，
+    /// 导致悬停跟踪区域没有跟着内容下移，高亮比鼠标低了约一个标题栏高度。
     private var sidebar: some View {
-        VStack(spacing: 0) {
-            Color.clear
-                .frame(height: DS.Space.titlebarHeight)
+        List(selection: sidebarSelection) {
+            Section {
+                ForEach(AppRoute.allCases) { route in
+                    Label(route.title, systemImage: route.symbol)
+                        .badge(badge(for: route))
+                        .tag(SidebarItem.route(route))
+                }
+            }
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: DS.Space.l) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        ForEach(AppRoute.allCases) { route in
-                            let item = SidebarItem.route(route)
-                            let selected = activeSelection == item
-                            let count = badge(for: route)
-                            let isUrgent = route == .network && count > 0
-
-                            Button {
-                                if route == .accounts, vm.unsavedEdits == nil {
-                                    vm.selectedAccountID = nil
-                                }
-                                vm.navigate(to: route)
-                            } label: {
-                                HStack(spacing: DS.Space.s) {
-                                    Image(systemName: route.symbol)
-                                        .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                                        .foregroundStyle(selected ? Color.accentColor : .secondary)
-                                        .frame(width: 18, alignment: .center)
-                                    Text(route.title)
-                                        .font(.system(size: 13, weight: selected ? .semibold : .regular))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    Spacer(minLength: 4)
-                                    if count > 0 {
-                                        SidebarBadge(
-                                            "\(count)",
-                                            tone: isUrgent ? DS.Semantic.caution : Color.accentColor,
-                                            emphasized: true
-                                        )
-                                    }
-                                }
-                                .sidebarRowStyle(selected: selected, accent: .accentColor)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityAddTraits(selected ? [.isSelected] : [])
-                        }
+            if !vm.accounts.isEmpty {
+                let accounts = vm.accounts
+                Section {
+                    ForEach(Array(accounts.enumerated()), id: \.element.id) { idx, acc in
+                        SidebarAccountRow(
+                            account: acc,
+                            state: vm.runningStates[acc.id] ?? .stopped,
+                            hotkey: vm.hotkeyLabel(forIndex: idx),
+                            now: vm.clock
+                        )
+                        .tag(SidebarItem.account(acc.id))
+                        .accessibilityAction(named: "打开或切换") { vm.openOrFocus(account: acc) }
+                        .accessibilityAction(named: "上移") { vm.moveAccount(acc, by: -1) }
+                        .accessibilityAction(named: "下移") { vm.moveAccount(acc, by: 1) }
                     }
-
-                    if !vm.accounts.isEmpty {
-                        let accounts = displayedSidebarAccounts
-                        VStack(alignment: .leading, spacing: DS.Space.xs) {
-                            HStack(spacing: DS.Space.xs) {
-                                Text("账号列表")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(.secondary)
-                                    .help("拖动排序，顺序对应 ⌘⌥1–9")
-                                Spacer()
-                                Button {
-                                    vm.requestAddAccount()
-                                } label: {
-                                    Image(systemName: "plus")
-                                        .font(.system(size: 11, weight: .semibold))
-                                }
-                                .buttonStyle(.dsGhostIcon(size: 22))
-                                .help("添加一个 Claude 账号（⌘N）")
-                                .accessibilityLabel("添加账号")
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.bottom, 2)
-
-                            VStack(alignment: .leading, spacing: 3) {
-                                ForEach(Array(accounts.enumerated()), id: \.element.id) { idx, acc in
-                                    let selected = activeSelection == .account(acc.id)
-                                    SidebarAccountRow(
-                                        account: acc,
-                                        state: vm.runningStates[acc.id] ?? .stopped,
-                                        hotkey: vm.hotkeyLabel(forIndex: idx),
-                                        isSelected: selected,
-                                        now: vm.clock,
-                                        onSelect: { vm.navigate(to: .accounts, account: acc.id) },
-                                        onDoubleClick: { vm.openOrFocus(account: acc) }
-                                    )
-                                    .onDrag {
-                                        dragResetTask?.cancel()
-                                        dragResetTask = nil
-                                        draggedAccountID = acc.id
-                                        dragPreviewOrder = vm.accounts.map(\.id)
-                                        return AccountSidebarDropDelegate.itemProvider(for: acc.id)
-                                    }
-                                    .onDrop(
-                                        of: [AccountSidebarDropDelegate.dragType],
-                                        delegate: AccountSidebarDropDelegate(
-                                            targetID: acc.id,
-                                            draggedID: draggedAccountID,
-                                            onCancelReset: {
-                                                dragResetTask?.cancel()
-                                                dragResetTask = nil
-                                            },
-                                            onPreviewMove: { draggedID, targetID in
-                                                previewMoveAccount(draggedID: draggedID, toTarget: targetID)
-                                            },
-                                            onCommit: { draggedID in
-                                                commitAccountDrop(draggedID: draggedID)
-                                            },
-                                            onScheduleReset: {
-                                                scheduleDragReset()
-                                            }
-                                        )
-                                    )
-                                    .contextMenu {
-                                        Button("打开或切换") { vm.openOrFocus(account: acc) }
-                                        Button("编辑设置…") { vm.showAccount(acc.id) }
-                                        Divider()
-                                        Button("上移") { vm.moveAccount(acc, by: -1) }
-                                            .disabled(idx == 0)
-                                        Button("下移") { vm.moveAccount(acc, by: 1) }
-                                            .disabled(idx == accounts.count - 1)
-                                    }
-                                    .accessibilityAction(named: "打开或切换") { vm.openOrFocus(account: acc) }
-                                    .accessibilityAction(named: "上移") { vm.moveAccount(acc, by: -1) }
-                                    .accessibilityAction(named: "下移") { vm.moveAccount(acc, by: 1) }
-                                }
-                            }
-                            .onHover { _ in
-                                if dragPreviewOrder == nil, draggedAccountID != nil {
-                                    draggedAccountID = nil
-                                }
-                            }
+                    // 系统 List 自带的拖动排序，顺序对应 ⌘⌥1–9。
+                    .onMove { source, destination in
+                        vm.moveAccounts(from: source, to: destination)
+                    }
+                } header: {
+                    HStack(spacing: DS.Space.xs) {
+                        Text("账号列表")
+                            .help("拖动排序，顺序对应 ⌘⌥1–9")
+                        Spacer()
+                        Button {
+                            vm.requestAddAccount()
+                        } label: {
+                            Image(systemName: "plus")
                         }
+                        .buttonStyle(.borderless)
+                        .help("添加一个 Claude 账号（⌘N）")
+                        .accessibilityLabel("添加账号")
                     }
                 }
-                .padding(.horizontal, DS.Space.m)
-                .padding(.top, DS.Space.s)
-                .padding(.bottom, DS.Space.m)
             }
-
+        }
+        .listStyle(.sidebar)
+        // 系统的右键菜单 + 主操作：双击 / 回车打开账号，单击只选中，不再等双击判定超时。
+        .contextMenu(forSelectionType: SidebarItem.self) { items in
+            if items.count == 1, case .account(let id) = items.first,
+               let idx = vm.accounts.firstIndex(where: { $0.id == id }) {
+                let acc = vm.accounts[idx]
+                Button("打开或切换") { vm.openOrFocus(account: acc) }
+                Button("编辑设置…") { vm.showAccount(acc.id) }
+                Divider()
+                Button("上移") { vm.moveAccount(acc, by: -1) }
+                    .disabled(idx == 0)
+                Button("下移") { vm.moveAccount(acc, by: 1) }
+                    .disabled(idx == vm.accounts.count - 1)
+            }
+        } primaryAction: { items in
+            guard items.count == 1, case .account(let id) = items.first,
+                  let acc = vm.accounts.first(where: { $0.id == id }) else { return }
+            vm.openOrFocus(account: acc)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             guardFooter
-        }
-        .ignoresSafeArea(.container, edges: .top)
-        .background(VisualEffectBackground(material: .sidebar, blendingMode: .behindWindow).ignoresSafeArea())
-    }
-
-    private func previewMoveAccount(draggedID: String, toTarget targetID: String) {
-        dragResetTask?.cancel()
-        dragResetTask = nil
-        var order = dragPreviewOrder ?? vm.accounts.map(\.id)
-        guard draggedID != targetID,
-              let from = order.firstIndex(of: draggedID),
-              let to = order.firstIndex(of: targetID)
-        else {
-            if dragPreviewOrder == nil { dragPreviewOrder = order }
-            return
-        }
-        withAnimation(DS.Motion.quick) {
-            order.move(fromOffsets: IndexSet(integer: from), toOffset: to > from ? to + 1 : to)
-            dragPreviewOrder = order
-        }
-    }
-
-    private func commitAccountDrop(draggedID: String) {
-        dragResetTask?.cancel()
-        dragResetTask = nil
-        defer {
-            draggedAccountID = nil
-            dragPreviewOrder = nil
-        }
-        guard let order = dragPreviewOrder,
-              let originalIndex = vm.accounts.firstIndex(where: { $0.id == draggedID }),
-              let finalIndex = order.firstIndex(of: draggedID),
-              originalIndex != finalIndex
-        else { return }
-        let destination = finalIndex > originalIndex ? finalIndex + 1 : finalIndex
-        vm.moveAccounts(from: IndexSet(integer: originalIndex), to: destination)
-    }
-
-    private func scheduleDragReset() {
-        dragResetTask?.cancel()
-        dragResetTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(180))
-            guard !Task.isCancelled else { return }
-            withAnimation(DS.Motion.quick) {
-                dragPreviewOrder = nil
-            }
-            dragResetTask = nil
         }
     }
 
@@ -429,21 +326,17 @@ struct MainWorkbenchView: View {
 
 // MARK: - Sidebar Supporting Components
 
+/// 侧边栏账号行：只负责内容，选中、悬停、焦点、点击都由系统 List 处理。
 private struct SidebarAccountRow: View {
     let account: AccountProfile
     let state: RunningState
     let hotkey: String?
-    let isSelected: Bool
     let now: Date
-    let onSelect: () -> Void
-    let onDoubleClick: () -> Void
 
     var body: some View {
         HStack(spacing: DS.Space.s) {
             AccountAvatar(account: account, state: state, size: AccountAvatar.Size.small.rawValue)
             Text(account.name)
-                .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
-                .foregroundStyle(.primary)
                 .lineLimit(1)
             Spacer(minLength: 4)
             if let headroom = account.quota?.effectiveHeadroom(at: now) {
@@ -456,28 +349,7 @@ private struct SidebarAccountRow: View {
                 .help("剩余额度（取 5\u{00A0}小时与 7\u{00A0}天中较少的一个）")
             }
         }
-        .sidebarRowStyle(selected: isSelected, accent: account.accentColor)
-        .onTapGesture(count: 2) {
-            onDoubleClick()
-        }
-        .onTapGesture(count: 1) {
-            onSelect()
-        }
-        .focusable()
-        .onKeyPress(.return) {
-            onSelect()
-            return .handled
-        }
-        .onKeyPress(.space) {
-            onSelect()
-            return .handled
-        }
         .help(hotkey.map { String(localized: "双击打开或切换 · \($0)") } ?? String(localized: "双击打开或切换"))
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
-        .accessibilityAction {
-            onSelect()
-        }
     }
 }
 
@@ -526,56 +398,6 @@ private struct SidebarGuardFooter: View {
             withAnimation(DS.Motion.quick) { isHovered = hovering }
         }
         .help("查看每个账号的出口守护状态")
-    }
-}
-
-private struct AccountSidebarDropDelegate: DropDelegate {
-    static let dragType: UTType =
-        UTType(tag: "claudedock-account-id", tagClass: .filenameExtension, conformingTo: .data) ?? .data
-
-    let targetID: String
-    let draggedID: String?
-    let onCancelReset: () -> Void
-    let onPreviewMove: (String, String) -> Void
-    let onCommit: (String) -> Void
-    let onScheduleReset: () -> Void
-
-    static func itemProvider(for accountID: String) -> NSItemProvider {
-        let provider = NSItemProvider()
-        let data = Data(accountID.utf8)
-        provider.registerDataRepresentation(forTypeIdentifier: dragType.identifier, visibility: .ownProcess) { completion in
-            completion(data, nil)
-            return nil
-        }
-        return provider
-    }
-
-    func validateDrop(info: DropInfo) -> Bool {
-        draggedID != nil && info.hasItemsConforming(to: [Self.dragType])
-    }
-
-    func dropEntered(info: DropInfo) {
-        guard validateDrop(info: info), let draggedID else { return }
-        onPreviewMove(draggedID, targetID)
-    }
-
-    func dropUpdated(info: DropInfo) -> DropProposal? {
-        guard validateDrop(info: info) else {
-            return DropProposal(operation: .cancel)
-        }
-        onCancelReset()
-        return DropProposal(operation: .move)
-    }
-
-    func dropExited(info: DropInfo) {
-        guard draggedID != nil else { return }
-        onScheduleReset()
-    }
-
-    func performDrop(info: DropInfo) -> Bool {
-        guard validateDrop(info: info), let draggedID else { return false }
-        onCommit(draggedID)
-        return true
     }
 }
 
