@@ -34,6 +34,9 @@ public struct LiveClaudeSession: Identifiable, Equatable, Sendable {
 public final class SessionRadar: Sendable {
     private let homeDirectory: URL
     private var fm: FileManager { .default }
+    /// hostSessionId → 所属账号名的缓存。同一个会话的归属不会变，
+    /// 之前每 9 秒都要把 claude-code-sessions 下的 JSON 整个读进内存做子串搜索，实机采样里这是后台最大的 CPU 热点。
+    private let ownerCache = OwnerCache()
 
     public init(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) {
         self.homeDirectory = homeDirectory
@@ -128,6 +131,13 @@ public final class SessionRadar: Sendable {
         guard let rawHost = hostSessionID, !rawHost.isEmpty else {
             return "terminal"
         }
+        if let cached = ownerCache.owner(for: rawHost) { return cached }
+        let owner = scanDesktopOwner(rawHost: rawHost, accounts: accounts)
+        ownerCache.store(owner, for: rawHost)
+        return owner
+    }
+
+    private func scanDesktopOwner(rawHost: String, accounts: [AccountProfile]) -> String {
         let needle = rawHost.hasPrefix("local_") ? String(rawHost.dropFirst("local_".count)) : rawHost
         for acc in accounts {
             let sessDir = acc.userDataDirectory(homeDirectory: homeDirectory)
@@ -165,5 +175,32 @@ public final class SessionRadar: Sendable {
             }
         }
         return false
+    }
+}
+
+/// 线程安全的小缓存：找到归属的结果永久保留；"unknown" 只保留 60 秒，之后再扫一次，
+/// 这样新会话的文件稍晚写入也能被认出来，又不会每轮都全量扫描。
+private final class OwnerCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String: (owner: String, at: Date)] = [:]
+    private let unknownTTL: TimeInterval = 60
+
+    func owner(for host: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = entries[host] else { return nil }
+        if entry.owner == "unknown", Date().timeIntervalSince(entry.at) > unknownTTL {
+            entries[host] = nil
+            return nil
+        }
+        return entry.owner
+    }
+
+    func store(_ owner: String, for host: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        // 会话数量很少，超过上限就整体清空，避免长期运行时无限增长。
+        if entries.count > 512 { entries.removeAll() }
+        entries[host] = (owner, Date())
     }
 }
